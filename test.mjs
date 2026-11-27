@@ -7,7 +7,8 @@ import {join} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 test('Registration, role isolation, duplicate checks, issue resolution, replacement and card issuance',async()=>{
  const dir=mkdtempSync(join(tmpdir(),'sports-test-')),port=17143,base='http://127.0.0.1:'+port;
- const proc=spawn(process.execPath,['server.mjs'],{env:{...process.env,DATA_DIR:dir,PORT:String(port),ADMIN_PASSWORD:'Test-Only-Strong-Password'},stdio:'ignore'});
+ const env={...process.env,DATA_DIR:dir,PORT:String(port),ADMIN_PASSWORD:'Test-Only-Strong-Password'};for(const k of ['DB_HOST','DB_PORT','DB_NAME','DB_USER','DB_PASSWORD','DB_SSL_CA','VERCEL'])delete env[k];
+ const proc=spawn(process.execPath,['server.mjs'],{env,stdio:'ignore'});
  const pic='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2Z8AAAAASUVORK5CYII=';
  const call=async(path,body,cookie='')=>{let r=await fetch(base+'/api/'+path,{method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json',Cookie:cookie},body:body===undefined?undefined:JSON.stringify(body)});return {status:r.status,data:await r.json(),cookie:r.headers.get('set-cookie')?.split(';')[0]}};
  try{
@@ -35,8 +36,7 @@ test('Registration, role isolation, duplicate checks, issue resolution, replacem
   assert.equal((await call('verify',{id:p,checklist:true},issue)).status,403);
   assert.equal((await call('verify',{id:p,checklist:true},verify)).status,200);
   assert.equal((await call('card',{id:p,serial:'C001'},verify)).status,403);
-  assert.equal((await call('card',{id:p,serial:'C001'},issue)).status,200);
-  assert.equal((await call('card',{id:p,serial:'C002'},issue)).status,400);
+  const claims=await Promise.all([call('card',{id:p,serial:'C001'},issue),call('card',{id:p,serial:'C002'},issue)]);assert.deepEqual(claims.map(x=>x.status).sort(),[200,400]);
   let tracked=(await call('track',reg)).data;assert.equal(tracked.players[0].issued,true);assert.equal(tracked.players[0].cnic,undefined);
   assert.equal((await call('track',{id:reg.id,token:'wrong'})).status,404);
   assert.equal((await call('replacement/request',{...reg,player:p,reason:'Unavailable',newPlayer:{name:'Replacement',cnic:'3333333333333',phone:'03000000002',photo:pic}})).status,200);

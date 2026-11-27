@@ -6,25 +6,37 @@ import {mkdirSync,readFileSync,writeFileSync,existsSync} from 'node:fs';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 const root=fileURLToPath(new URL('.',import.meta.url)), dir=process.env.DATA_DIR||join(root,'data');
-const remote=!!process.env.TURSO_DATABASE_URL, ctx=new AsyncLocalStorage();
+const remote=!!process.env.DB_HOST, ctx=new AsyncLocalStorage();
 let db, key, client;
 if(remote){
-  if(!process.env.TURSO_AUTH_TOKEN||!process.env.DATA_ENCRYPTION_KEY)throw Error('Missing database or encryption configuration');
+  for(const name of ['DB_HOST','DB_NAME','DB_USER','DB_PASSWORD','DATA_ENCRYPTION_KEY']){
+    if(!process.env[name])throw Error('Missing environment variable: '+name);
+  }
   key=Buffer.from(process.env.DATA_ENCRYPTION_KEY,'base64');
   if(key.length!==32)throw Error('DATA_ENCRYPTION_KEY must decode to 32 bytes');
-  const {createClient}=await import('@libsql/client');
-  client=createClient({url:process.env.TURSO_DATABASE_URL,authToken:process.env.TURSO_AUTH_TOKEN});
+  const {default:mysql}=await import('mysql2/promise');
+  const port=Number(process.env.DB_PORT||3306);
+  if(!Number.isInteger(port)||port<1||port>65535)throw Error('Invalid DB_PORT');
+  client=mysql.createPool({host:process.env.DB_HOST,port,database:process.env.DB_NAME,user:process.env.DB_USER,password:process.env.DB_PASSWORD,ssl:{rejectUnauthorized:true,verifyIdentity:true,...(process.env.DB_SSL_CA?{ca:process.env.DB_SSL_CA.replaceAll('\\n','\n')}: {})},connectTimeout:10000,waitForConnections:true,connectionLimit:4,queueLimit:30,enableKeepAlive:true,charset:'utf8mb4'});
 }else{
-  if(process.env.VERCEL)throw Error('Remote database required on Vercel');
+  if(process.env.VERCEL)throw Error('Missing DB_HOST environment variable; configure MySQL on Vercel');
   mkdirSync(dir,{recursive:true,mode:0o700});
   const keyPath=join(dir,'key'); if(!existsSync(keyPath))writeFileSync(keyPath,randomBytes(32),{mode:0o600});
   key=readFileSync(keyPath); db=new DatabaseSync(join(dir,'sports.sqlite'));
 }
-const execute=async(sql,args=[])=>remote?await (ctx.getStore()||client).execute({sql,args}):null;
-const get=async(sql,...a)=>remote?(await execute(sql,a)).rows[0]:db.prepare(sql).get(...a);
-const all=async(sql,...a)=>remote?(await execute(sql,a)).rows:db.prepare(sql).all(...a);
+const execute=async(sql,args=[])=>{const [result]=await (ctx.getStore()||client).execute(sql.replace(/^INSERT OR IGNORE/i,'INSERT IGNORE'),args);return result};
+const get=async(sql,...a)=>remote?(await execute(sql,a))[0]:db.prepare(sql).get(...a);
+const all=async(sql,...a)=>remote?await execute(sql,a):db.prepare(sql).all(...a);
 const run=async(sql,...a)=>remote?await execute(sql,a):db.prepare(sql).run(...a);
-async function tx(fn){if(remote){const t=await client.transaction('write');try{const x=await ctx.run(t,fn);await t.commit();return x}catch(e){await t.rollback();throw e}finally{t.close()}}db.exec('BEGIN IMMEDIATE');try{const x=await fn();db.exec('COMMIT');return x}catch(e){db.exec('ROLLBACK');throw e}}
+let localQueue=Promise.resolve();
+async function tx(fn){
+ if(remote){
+  const t=await client.getConnection();
+  try{await t.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');await t.beginTransaction();await t.query('SELECT id FROM operation_lock WHERE id=1 FOR UPDATE');const x=await ctx.run(t,fn);await t.commit();return x}catch(e){await t.rollback();throw e}finally{t.release()}
+ }
+ let release;const prior=localQueue;localQueue=new Promise(r=>release=r);await prior;
+ try{db.exec('BEGIN IMMEDIATE');try{const x=await fn();db.exec('COMMIT');return x}catch(e){db.exec('ROLLBACK');throw e}}finally{release()}
+}
 const schema=`
 CREATE TABLE IF NOT EXISTS sports(id INTEGER PRIMARY KEY,name TEXT UNIQUE,players INTEGER,fee INTEGER,active INTEGER DEFAULT 1,capacity INTEGER DEFAULT 1000);
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY,username TEXT UNIQUE,password TEXT,role TEXT,active INTEGER DEFAULT 1);
@@ -38,7 +50,11 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_active_card ON cards(player_id) WHERE stat
 CREATE TABLE IF NOT EXISTS replacements(id TEXT PRIMARY KEY,reg_id TEXT REFERENCES registrations(id),player_id TEXT REFERENCES players(id),name TEXT,cnic TEXT,cnic_hash TEXT,phone TEXT,photo_id TEXT,reason TEXT,status TEXT DEFAULT 'Pending',created TEXT);
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,actor TEXT,action TEXT,target TEXT,time TEXT);
 `;
-if(remote){await client.batch(schema.split(';').map(x=>x.trim()).filter(Boolean).map(sql=>({sql,args:[]})),'write')}else{db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;'+schema)}
+if(remote){
+ const {mysqlSchema}=await import('./mysql-schema.mjs');
+ for(const sql of mysqlSchema)await client.query(sql);
+ await client.query('INSERT IGNORE INTO operation_lock(id) VALUES(1)');
+}else{db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;'+schema)}
 const sports=[['Cricket',12,4000],['Futsal',10,4000],['Volleyball',8,1500],['Basketball',8,4000],['Arm Wrestling',1,1000],['Tug of War',8,1000],['Snooker',2,null],['Badminton Singles',1,1000],['Badminton Doubles',2,1500],['Ludo',2,400],['Table Tennis Singles',1,1200],['Table Tennis Doubles',2,2000]];
 for(const [n,p,f] of sports)await run('INSERT OR IGNORE INTO sports(name,players,fee,active) VALUES(?,?,?,?)',n,p,f,f===null?0:1);
 const now=()=>new Date().toISOString(), id=()=>randomBytes(12).toString('hex'), hash=s=>createHash('sha256').update(s).digest('hex'), fingerprint=s=>createHmac('sha256',key).update(s).digest('hex');
@@ -84,15 +100,15 @@ export default async function handler(req,res){try{
  if(p==='/api/issue'&&method==='POST'){auth('VERIFICATION_OFFICER','FINANCE_OFFICER');let b=await body();return json((await tx(async()=>{let r=(await get('SELECT id FROM registrations WHERE id=?',b.reg_id));need(r&&clean(b.category)&&clean(b.description),'Issue details required');if(b.player_id)need((await get('SELECT id FROM players WHERE id=? AND reg_id=?',b.player_id,r.id)),'Invalid player');need(!(await get("SELECT c.id FROM cards c JOIN players p ON p.id=c.player_id WHERE p.reg_id=? AND (p.id=? OR ? IS NULL) AND c.status='Issued'",r.id,b.player_id||null,b.player_id||null)),'Revoke issued cards before flagging');(await issue(r.id,b.player_id||null,clean(b.category),clean(b.description,500),u.username));if(b.player_id)(await run("UPDATE players SET status='Flagged' WHERE id=?",b.player_id));(await audit(u.username,'Issue flagged',r.id));return {ok:true}})))}
  if(p==='/api/issues'&&method==='GET'){auth('VERIFICATION_OFFICER','FINANCE_OFFICER');return json((await all('SELECT * FROM issues ORDER BY created DESC')))}
  if(p==='/api/resolve'&&method==='POST'){auth();if(u.role!=='SUPER_ADMIN')fail(403,'Not authorized');let b=await body();need(clean(b.note),'Resolution required');return json((await tx(async()=>{let x=(await get('SELECT * FROM issues WHERE id=?',b.id));need(x,'Issue not found');(await run("UPDATE issues SET status='Resolved',resolution=? WHERE id=?",clean(b.note,500),x.id));if(x.player_id&&!(await blocked({id:x.player_id,reg_id:x.reg_id})))(await run("UPDATE players SET status='Pending' WHERE id=? AND status='Flagged'",x.player_id));(await audit(u.username,'Issue resolved',b.id));return {ok:true}})))}
- if(p==='/api/card'&&method==='POST'){auth('CARD_ISSUANCE_OFFICER');let b=await body();return json((await tx(async()=>{let x=(await get('SELECT p.*,r.payment FROM players p JOIN registrations r ON r.id=p.reg_id WHERE p.id=? AND p.active=1',b.id));need(x&&x.status==='Verified'&&x.payment==='Verified'&&!(await blocked(x)),'Player is not eligible');need(!(await get("SELECT id FROM cards WHERE player_id=? AND status='Issued'",x.id)),'Card already issued');let serial=clean(b.serial);need(serial&&!(await get('SELECT id FROM cards WHERE serial=?',serial)),'Unique physical card serial required');(await run('INSERT INTO cards VALUES(?,?,?,?,?,?)',id(),x.id,serial,'Issued',u.username,now()));(await audit(u.username,'Card issued',x.id));return {ok:true}})))}
+ if(p==='/api/card'&&method==='POST'){auth('CARD_ISSUANCE_OFFICER');let b=await body();return json((await tx(async()=>{let x=(await get('SELECT p.*,r.payment FROM players p JOIN registrations r ON r.id=p.reg_id WHERE p.id=? AND p.active=1',b.id));need(x&&x.status==='Verified'&&x.payment==='Verified'&&!(await blocked(x)),'Player is not eligible');need(!(await get("SELECT id FROM cards WHERE player_id=? AND status='Issued'",x.id)),'Card already issued');let serial=clean(b.serial);need(serial&&!(await get('SELECT id FROM cards WHERE serial=?',serial)),'Unique physical card serial required');(await run('INSERT INTO cards(id,player_id,serial,status,issued_by,issued_at) VALUES(?,?,?,?,?,?)',id(),x.id,serial,'Issued',u.username,now()));(await audit(u.username,'Card issued',x.id));return {ok:true}})))}
  if(p==='/api/card/revoke'&&method==='POST'){auth('SUPER_ADMIN');let b=await body();need(clean(b.note),'Revocation reason required');return json((await tx(async()=>{let x=(await get("SELECT id FROM cards WHERE player_id=? AND status='Issued'",b.id));need(x,'No active card');(await run("UPDATE cards SET status='Revoked' WHERE id=?",x.id));(await audit(u.username,'Card revoked: '+clean(b.note,200),b.id));return {ok:true}})))}
  if(p==='/api/replacements'&&method==='GET'){auth('SUPER_ADMIN');return json((await all("SELECT id,reg_id,player_id,name,photo_id,reason,status,created FROM replacements ORDER BY created DESC")))}
  if(p==='/api/replacement/decision'&&method==='POST'){auth('SUPER_ADMIN');let b=await body();return json((await tx(async()=>{let x=(await get("SELECT q.*,r.sport_id FROM replacements q JOIN registrations r ON r.id=q.reg_id WHERE q.id=? AND q.status='Pending'",b.id));need(x&&['Approved','Rejected'].includes(b.status),'Invalid request');if(b.status==='Approved'){need((await get('SELECT id FROM players WHERE id=? AND active=1',x.player_id))&&!(await duplicate(x.cnic_hash,x.sport_id,x.player_id)),'Player no longer eligible');(await run("UPDATE cards SET status='Revoked' WHERE player_id=? AND status='Issued'",x.player_id));(await run('UPDATE players SET active=0 WHERE id=?',x.player_id));(await run('INSERT INTO players(id,reg_id,name,cnic,cnic_hash,phone,photo_id) VALUES(?,?,?,?,?,?,?)',id(),x.reg_id,x.name,x.cnic,x.cnic_hash,x.phone,x.photo_id))}(await run('UPDATE replacements SET status=? WHERE id=?',b.status,x.id));(await audit(u.username,'Replacement '+b.status,x.id));return {ok:true}})))}
  if(p==='/api/users'&&method==='GET'){auth('SUPER_ADMIN');return json((await all('SELECT id,username,role,active FROM users')))}
  if(p==='/api/users/update'&&method==='POST'){auth('SUPER_ADMIN');let b=await body();need(Number(b.id)!==u.id,'Cannot modify your own account here');let x=(await get('SELECT * FROM users WHERE id=?',Number(b.id)));need(x,'Staff account not found');if(b.password){need(String(b.password).length>=12,'Password must have at least 12 characters');(await run('UPDATE users SET password=? WHERE id=?',pass(b.password),x.id))}if(typeof b.active==='boolean')(await run('UPDATE users SET active=? WHERE id=?',b.active?1:0,x.id));(await run('DELETE FROM sessions WHERE user_id=?',x.id));(await audit(u.username,'Staff account updated',x.username));return json({ok:true})}
  if(p==='/api/users'&&method==='POST'){auth('SUPER_ADMIN');let b=await body();need(clean(b.username)&&String(b.password).length>=12&&roles.includes(b.role),'Username, 12-character password and role required');(await run('INSERT INTO users(username,password,role) VALUES(?,?,?)',clean(b.username),pass(b.password),b.role));(await audit(u.username,'Staff created',b.username));return json({ok:true})}
- if(p==='/api/sports'&&method==='POST'){auth('SUPER_ADMIN');let b=await body(),fee=Number(b.fee),players=Number(b.players),capacity=Number(b.capacity);need(b.fee!==''&&b.fee!==null&&Number.isSafeInteger(fee)&&fee>=0&&Number.isSafeInteger(players)&&players>=1&&players<=30&&Number.isSafeInteger(capacity)&&capacity>=1,'Invalid sport configuration');(await run('UPDATE sports SET fee=?,players=?,capacity=?,active=? WHERE id=?',fee,players,capacity,b.active?1:0,Number(b.id)));(await audit(u.username,'Sport updated',String(b.id)));return json({ok:true})}
+ if(p==='/api/sports'&&method==='POST'){auth('SUPER_ADMIN');let b=await body(),fee=Number(b.fee),players=Number(b.players),capacity=Number(b.capacity);need(b.fee!==''&&b.fee!==null&&Number.isSafeInteger(fee)&&fee>=0&&Number.isSafeInteger(players)&&players>=1&&players<=30&&Number.isSafeInteger(capacity)&&capacity>=1,'Invalid sport configuration');return json(await tx(async()=>{await run('UPDATE sports SET fee=?,players=?,capacity=?,active=? WHERE id=?',fee,players,capacity,b.active?1:0,Number(b.id));await audit(u.username,'Sport updated',String(b.id));return {ok:true}}))}
  if(p==='/api/audit'){auth('SUPER_ADMIN');return json((await all('SELECT * FROM audit ORDER BY id DESC LIMIT 500')))}
  fail(404,'Not found')
- }catch(e){let status=e.status||(/UNIQUE constraint failed/.test(e.message)?409:500);if(status===500)console.error(e);res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify({error:status===500?'Server error':status===409?'Duplicate record':e.message}))}}
+ }catch(e){let status=e.status||(e.code==='ER_DUP_ENTRY'||/UNIQUE constraint failed/.test(e.message)?409:500);if(status===500)console.error('Request failed:',e.code||e.name);res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify({error:status===500?'Server error':status===409?'Duplicate record':e.message}))}}
 if(!process.env.VERCEL)http.createServer(handler).listen(Number(process.env.PORT||3000),process.env.HOST||'127.0.0.1',()=>console.log('Sports platform running on port '+(process.env.PORT||3000)));
