@@ -8,13 +8,14 @@ import {fileURLToPath} from 'node:url';
 const root=fileURLToPath(new URL('.',import.meta.url)), dir=process.env.DATA_DIR||join(root,'data');
 const remote=!!process.env.DB_HOST, ctx=new AsyncLocalStorage();
 let db, key, client;
+async function startupStep(stage,fn){try{return await fn()}catch(error){error.startupStage=stage;throw error}}
 if(remote){
   for(const name of ['DB_HOST','DB_NAME','DB_USER','DB_PASSWORD','DATA_ENCRYPTION_KEY']){
     if(!process.env[name])throw Error('Missing environment variable: '+name);
   }
   key=Buffer.from(process.env.DATA_ENCRYPTION_KEY,'base64');
   if(key.length!==32)throw Error('DATA_ENCRYPTION_KEY must decode to 32 bytes');
-  const {default:mysql}=await import('mysql2/promise');
+  const {default:mysql}=await startupStep('load MySQL driver',()=>import('mysql2/promise'));
   const port=Number(process.env.DB_PORT||3306);
   if(!Number.isInteger(port)||port<1||port>65535)throw Error('Invalid DB_PORT');
   client=mysql.createPool({host:process.env.DB_HOST,port,database:process.env.DB_NAME,user:process.env.DB_USER,password:process.env.DB_PASSWORD,ssl:{rejectUnauthorized:true,verifyIdentity:true,...(process.env.DB_SSL_CA?{ca:process.env.DB_SSL_CA.replaceAll('\\n','\n')}: {})},connectTimeout:10000,waitForConnections:true,connectionLimit:4,queueLimit:30,enableKeepAlive:true,charset:'utf8mb4'});
@@ -51,12 +52,13 @@ CREATE TABLE IF NOT EXISTS replacements(id TEXT PRIMARY KEY,reg_id TEXT REFERENC
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,actor TEXT,action TEXT,target TEXT,time TEXT);
 `;
 if(remote){
- const {mysqlSchema}=await import('./mysql-schema.mjs');
- for(const sql of mysqlSchema)await client.query(sql);
- await client.query('INSERT IGNORE INTO operation_lock(id) VALUES(1)');
+ const {mysqlSchema}=await startupStep('load database schema',()=>import('./mysql-schema.mjs'));
+ await startupStep('connect and authenticate to MySQL',()=>client.query('SELECT 1'));
+ for(const sql of mysqlSchema){const table=sql.match(/CREATE TABLE IF NOT EXISTS (\w+)/)?.[1]||'unknown';await startupStep('create table '+table,()=>client.query(sql))}
+ await startupStep('initialize database lock',()=>client.query('INSERT IGNORE INTO operation_lock(id) VALUES(1)'));
 }else{db.exec('PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL;'+schema)}
 const sports=[['Cricket',12,4000],['Futsal',10,4000],['Volleyball',8,1500],['Basketball',8,4000],['Arm Wrestling',1,1000],['Tug of War',8,1000],['Snooker',2,null],['Badminton Singles',1,1000],['Badminton Doubles',2,1500],['Ludo',2,400],['Table Tennis Singles',1,1200],['Table Tennis Doubles',2,2000]];
-for(const [n,p,f] of sports)await run('INSERT OR IGNORE INTO sports(name,players,fee,active) VALUES(?,?,?,?)',n,p,f,f===null?0:1);
+await startupStep('seed sports',async()=>{for(const [n,p,f] of sports)await run('INSERT OR IGNORE INTO sports(name,players,fee,active) VALUES(?,?,?,?)',n,p,f,f===null?0:1)});
 const now=()=>new Date().toISOString(), id=()=>randomBytes(12).toString('hex'), hash=s=>createHash('sha256').update(s).digest('hex'), fingerprint=s=>createHmac('sha256',key).update(s).digest('hex');
 const enc=s=>{const iv=randomBytes(12),c=createCipheriv('aes-256-gcm',key,iv),v=Buffer.concat([c.update(s,'utf8'),c.final()]);return Buffer.concat([iv,c.getAuthTag(),v]).toString('base64')};
 const dec=s=>{const b=Buffer.from(s,'base64'),c=createDecipheriv('aes-256-gcm',key,b.subarray(0,12));c.setAuthTag(b.subarray(12,28));return Buffer.concat([c.update(b.subarray(28)),c.final()]).toString()};
@@ -64,7 +66,7 @@ const encryptBytes=b=>{const iv=randomBytes(12),c=createCipheriv('aes-256-gcm',k
 const decryptBytes=raw=>{const b=Buffer.from(raw),c=createDecipheriv('aes-256-gcm',key,b.subarray(0,12));c.setAuthTag(b.subarray(12,28));return Buffer.concat([c.update(b.subarray(28)),c.final()])};
 const pass=p=>{let salt=id();return salt+':'+scryptSync(p,salt,64).toString('hex')};
 const match=(p,h)=>{let [s,k]=h.split(':');return timingSafeEqual(Buffer.from(k,'hex'),scryptSync(p,s,64))};
-if(!(await get('SELECT id FROM users LIMIT 1'))){const p=process.env.ADMIN_PASSWORD;if(!p||p.length<12)throw Error('Set ADMIN_PASSWORD to a unique password of at least 12 characters on first run.');await run('INSERT OR IGNORE INTO users(username,password,role) VALUES(?,?,?)','admin',pass(p),'SUPER_ADMIN')}
+await startupStep('initialize Super Admin',async()=>{if(!(await get('SELECT id FROM users LIMIT 1'))){const p=process.env.ADMIN_PASSWORD;if(!p||p.length<12)throw Error('Set ADMIN_PASSWORD to a unique password of at least 12 characters on first run.');await run('INSERT OR IGNORE INTO users(username,password,role) VALUES(?,?,?)','admin',pass(p),'SUPER_ADMIN')}});
 const roles=['SUPER_ADMIN','FINANCE_OFFICER','VERIFICATION_OFFICER','CARD_ISSUANCE_OFFICER','SPORTS_COORDINATOR'];
 const audit=async(u,a,t)=>await run('INSERT INTO audit(actor,action,target,time) VALUES(?,?,?,?)',u,a,t,now());
 const fail=(s,m)=>{throw Object.assign(Error(m),{status:s})};
