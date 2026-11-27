@@ -1,4 +1,5 @@
 import http from 'node:http';
+import {connect as connectTCP} from 'node:net';
 import {DatabaseSync} from 'node:sqlite';
 import {AsyncLocalStorage} from 'node:async_hooks';
 import {randomBytes,scryptSync,timingSafeEqual,createHash,createHmac,createCipheriv,createDecipheriv} from 'node:crypto';
@@ -18,7 +19,11 @@ if(remote){
   const {default:mysql}=await startupStep('load MySQL driver',()=>import('mysql2/promise'));
   const port=Number(process.env.DB_PORT||3306);
   if(!Number.isInteger(port)||port<1||port>65535)throw Error('Invalid DB_PORT');
-  client=mysql.createPool({host:process.env.DB_HOST,port,database:process.env.DB_NAME,user:process.env.DB_USER,password:process.env.DB_PASSWORD,ssl:{rejectUnauthorized:true,verifyIdentity:true,...(process.env.DB_SSL_CA?{ca:process.env.DB_SSL_CA.replaceAll('\\n','\n')}: {})},connectTimeout:10000,waitForConnections:true,connectionLimit:4,queueLimit:30,enableKeepAlive:true,charset:'utf8mb4'});
+  const dbHost=process.env.DB_HOST;
+  const tlsName=process.env.DB_TLS_SERVER_NAME;
+  if(tlsName&&(!['127.0.0.1','localhost','::1'].includes(dbHost)||!/^[a-z0-9-]+\.hstgr\.io$/i.test(tlsName)))throw Error('DB_TLS_SERVER_NAME requires a local database and a valid Hostinger server hostname');
+  const localTransport=tlsName?{stream:()=>connectTCP({host:dbHost==='localhost'?'127.0.0.1':dbHost,port})}:{};
+  client=mysql.createPool({host:tlsName||dbHost,...localTransport,port,database:process.env.DB_NAME,user:process.env.DB_USER,password:process.env.DB_PASSWORD,ssl:{rejectUnauthorized:true,verifyIdentity:true,...(process.env.DB_SSL_CA?{ca:process.env.DB_SSL_CA.replaceAll('\\n','\n')}: {})},connectTimeout:10000,waitForConnections:true,connectionLimit:4,queueLimit:30,enableKeepAlive:true,charset:'utf8mb4'});
 }else{
   if(process.env.VERCEL)throw Error('Missing DB_HOST environment variable; configure MySQL on Vercel');
   mkdirSync(dir,{recursive:true,mode:0o700});
